@@ -54,10 +54,15 @@ sudo bash ~/wg-menubar/install.sh
 **only** these exact commands:
 
 ```
-/opt/homebrew/bin/wg show all dump          # read-only stats
-/opt/homebrew/bin/wg-quick up <tunnel>       # per discovered tunnel name
+/opt/homebrew/bin/wg show all dump           # read-only stats
+/opt/homebrew/bin/wg-quick up <tunnel>        # per discovered tunnel name
 /opt/homebrew/bin/wg-quick down <tunnel>
+/bin/cat /var/run/wireguard/<tunnel>.name     # read root-only name->utun map
 ```
+
+(The `.name` file that maps a config name to its `utunN` interface is
+`-r--------` root-owned, so the app reads it through this exact, per-tunnel
+`cat` entry to attribute stats correctly.)
 
 There are **no path wildcards** — deliberately. A rule like `wg-quick up *`
 would allow `sudo wg-quick up /tmp/evil.conf`, whose `PostUp` runs as root. The

@@ -56,7 +56,9 @@ TMP="$(mktemp)"
   echo "# Re-run install.sh after adding/removing a tunnel. Do not edit by hand."
   cmds=("$WG show all dump")
   for n in "${NAMES[@]}"; do
-    cmds+=("$WGQ up $n" "$WGQ down $n")
+    # Exact literals only (no wildcards). The cat entry lets the app read the
+    # root-only /var/run/wireguard/<n>.name to map the config name -> utunN.
+    cmds+=("$WGQ up $n" "$WGQ down $n" "/bin/cat /var/run/wireguard/$n.name")
   done
   # Join into a single NOPASSWD line, comma-separated.
   line="$REAL_USER ALL=(root) NOPASSWD: "

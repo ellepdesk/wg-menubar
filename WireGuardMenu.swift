@@ -109,7 +109,15 @@ enum WG {
     }
 
     static func utun(_ name: String) -> String? {
-        guard let s = try? String(contentsOfFile: "\(Env.runDir)/\(name).name", encoding: .utf8) else { return nil }
+        let path = "\(Env.runDir)/\(name).name"
+        var raw = try? String(contentsOfFile: path, encoding: .utf8)
+        if raw == nil {
+            // .name is root-only (-r-------- root:daemon). Read it via the
+            // scoped sudo rule (install.sh grants an exact `cat <path>` entry).
+            let r = sudo(["/bin/cat", path], timeout: 5)
+            if r.status == 0 { raw = r.out }
+        }
+        guard let s = raw else { return nil }
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? nil : t
     }
@@ -267,7 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 addDetail("Transfer:  ↓ \(humanBytes(s.rx))   ↑ \(humanBytes(s.tx))")
                 if let ut = t.utun { addDetail("Interface:  \(ut)") }
             } else if t.up {
-                addDetail("(stats need the passwordless sudo rule)")
+                addDetail("(stats unavailable — re-run install.sh to refresh the sudo rule)")
             }
         }
 
