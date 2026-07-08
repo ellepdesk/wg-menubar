@@ -1,0 +1,7 @@
+# Build artifacts
+WireGuardMenu.app/
+*.o
+*.dSYM/
+
+# macOS
+.DS_Store
