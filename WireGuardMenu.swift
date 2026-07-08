@@ -203,6 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var tunnels: [Tunnel] = []
     private var refreshTimer: Timer?
+    private var menuTimer: Timer?
     private let workQueue = DispatchQueue(label: "wg.refresh", qos: .userInitiated)
     private var busy = false
 
@@ -244,6 +245,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         rebuildMenu()
         refresh()
+    }
+
+    // While the menu is open, refresh every 1s so stats stay live. The timer
+    // must be added in .common mode — the default mode is suspended while a
+    // menu is tracking, so a plain scheduledTimer would never fire here.
+    func menuWillOpen(_ menu: NSMenu) {
+        menuTimer?.invalidate()
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(t, forMode: .common)
+        menuTimer = t
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuTimer?.invalidate()
+        menuTimer = nil
     }
 
     private func rebuildMenu() {
