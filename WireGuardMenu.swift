@@ -202,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var tunnels: [Tunnel] = []
+    private var sudoReady = true    // optimistic until the background probe says otherwise
     private var refreshTimer: Timer?
     private var menuTimer: Timer?
     private let workQueue = DispatchQueue(label: "wg.refresh", qos: .userInitiated)
@@ -233,8 +234,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refresh() {
         workQueue.async { [weak self] in
             let snap = WG.snapshot()
+            let ready = WG.sudoReady()
             DispatchQueue.main.async {
                 self?.tunnels = snap
+                self?.sudoReady = ready
                 self?.updateIcon()
                 if self?.menu.numberOfItems ?? 0 > 0 { self?.rebuildMenu() }
             }
@@ -297,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        if !WG.sudoReady() {
+        if !sudoReady {
             let warn = NSMenuItem(title: "⚠︎ Passwordless sudo not set up — run install.sh",
                                   action: #selector(openInstallHelp), keyEquivalent: "")
             warn.target = self
