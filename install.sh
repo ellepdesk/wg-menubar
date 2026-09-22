@@ -7,9 +7,11 @@
 #   3. Optionally installs the app to /Applications and adds it as a login item.
 #
 # The sudo rule grants ONLY, for the tunnels that exist right now:
-#     wg-quick up <name>        (exact)
-#     wg-quick down <name>      (exact)
-#     wg show all dump          (exact, read-only)
+#     wg-quick up <name>              (exact)
+#     wg-quick down <name>            (exact)
+#     wg show all dump                (exact, read-only)
+#     dscacheutil -flushcache         (exact, "Reset DNS" menu item)
+#     killall -HUP mDNSResponder      (exact, "Reset DNS" menu item)
 # No path wildcards — so it cannot be abused to `wg-quick up /tmp/evil.conf`
 # (whose PostUp would run as root). Re-run this after adding a new tunnel.
 #
@@ -54,7 +56,7 @@ TMP="$(mktemp)"
 {
   echo "# Managed by ~/wg-menubar/install.sh — passwordless, scoped WireGuard control."
   echo "# Re-run install.sh after adding/removing a tunnel. Do not edit by hand."
-  cmds=("$WG show all dump")
+  cmds=("$WG show all dump" "/usr/bin/dscacheutil -flushcache" "/usr/bin/killall -HUP mDNSResponder")
   for n in "${NAMES[@]}"; do
     # Exact literals only (no wildcards). The cat entry lets the app read the
     # root-only /var/run/wireguard/<n>.name to map the config name -> utunN.

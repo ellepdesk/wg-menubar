@@ -23,7 +23,11 @@ edits your config files.
 - Auto-discovers every `*.conf` in `/opt/homebrew/etc/wireguard`.
 - Shows per-tunnel status, endpoint, last handshake, and transfer counters.
 - One click to activate/deactivate each tunnel (runs `wg-quick up/down`).
-- No Dock icon, no window; refreshes every 10s.
+- No Dock icon; refreshes every 10s.
+- Menu bar too full and the icon hidden behind the notch? Open the app again
+  (Spotlight, Finder, `open -a WireGuardMenu`) and a small control window
+  appears with the same status and toggles. The login-item launch at boot
+  stays silent in the menu bar.
 
 ## Requirements
 
@@ -111,3 +115,15 @@ rm -rf /Applications/WireGuardMenu.app ~/wg-menubar/WireGuardMenu.app
 - Ad-hoc code-signed on build so the login item / menu-bar identity is stable.
 - Config *editing* is out of scope — edit `wg0.conf` with a text editor (as
   root) as before; the app picks up changes on the next toggle.
+
+## Development
+
+```sh
+bash build.sh   # compile WireGuardMenu.app
+bash test.sh    # run the process-helper tests (timeouts, lingering children, thread leaks)
+```
+
+"Sudo permission probe failed" in the menu means the `sudo -n -l` check could not
+run or timed out; it says nothing about the sudoers rule. Quit and relaunch the
+app; if it recurs, run `sample WireGuardMenu 5` and look for threads stuck below
+`run(_:_:timeout:)`.

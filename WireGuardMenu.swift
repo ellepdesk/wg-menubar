@@ -32,7 +32,43 @@ enum Env {
 
 // MARK: - Shell helper
 
-struct CmdResult { let status: Int32; let out: String; let err: String }
+struct CmdResult {
+    let status: Int32; let out: String; let err: String
+    /// The command never reported an exit status (launch failure or timeout),
+    /// so its result says nothing about permissions or state.
+    var indeterminate: Bool { status < 0 }
+}
+
+/// Collects a pipe's output via readabilityHandler (dispatch-driven), so no
+/// thread is ever parked in a blocking read that a lingering child could hold
+/// open forever.
+private final class PipeCollector {
+    private let lock = NSLock()
+    private var data = Data()
+    private let eof = DispatchSemaphore(value: 0)
+    private let handle: FileHandle
+
+    init(_ pipe: Pipe) {
+        handle = pipe.fileHandleForReading
+        handle.readabilityHandler = { [self] fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty { self.stop(); return }
+            lock.lock(); data.append(chunk); lock.unlock()
+        }
+    }
+
+    func waitEOF(until deadline: DispatchTime) { _ = eof.wait(timeout: deadline) }
+
+    func stop() {
+        handle.readabilityHandler = nil
+        eof.signal()
+    }
+
+    var string: String {
+        lock.lock(); defer { lock.unlock() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
 
 @discardableResult
 func run(_ launchPath: String, _ args: [String], timeout: TimeInterval = 20) -> CmdResult {
@@ -43,28 +79,34 @@ func run(_ launchPath: String, _ args: [String], timeout: TimeInterval = 20) -> 
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "\(Env.brewPrefix)/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     p.environment = env
+    p.standardInput = FileHandle.nullDevice
     let outPipe = Pipe(), errPipe = Pipe()
     p.standardOutput = outPipe
     p.standardError = errPipe
+    // Termination is observed through the handler, not waitUntilExit. The
+    // latter parks a GCD thread in a run loop; abandoned on timeout, enough of
+    // those starve the pool Foundation needs to deliver exit events, after
+    // which every command in the process "times out" forever.
+    let exited = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in exited.signal() }
     do { try p.run() } catch {
         return CmdResult(status: -1, out: "", err: "launch failed: \(error.localizedDescription)")
     }
-    // Drain pipes on background queues so a large output can't deadlock waitUntilExit.
-    var outData = Data(), errData = Data()
-    let g = DispatchGroup()
-    g.enter(); DispatchQueue.global().async { outData = outPipe.fileHandleForReading.readDataToEndOfFile(); g.leave() }
-    g.enter(); DispatchQueue.global().async { errData = errPipe.fileHandleForReading.readDataToEndOfFile(); g.leave() }
-    let deadline = DispatchTime.now() + timeout
-    let waiter = DispatchWorkItem { p.waitUntilExit() }
-    DispatchQueue.global().async(execute: waiter)
-    if waiter.wait(timeout: deadline) == .timedOut {
+    let out = PipeCollector(outPipe), err = PipeCollector(errPipe)
+
+    if exited.wait(timeout: .now() + timeout) == .timedOut {
+        // Best effort: sudo runs as root, so this usually cannot kill it. We
+        // still stop waiting; the handler fires later with nothing to do.
         p.terminate()
-        return CmdResult(status: -2, out: "", err: "timed out after \(Int(timeout))s")
+        out.stop(); err.stop()
+        return CmdResult(status: -2, out: out.string, err: "timed out after \(Int(timeout))s")
     }
-    g.wait()
-    return CmdResult(status: p.terminationStatus,
-                     out: String(data: outData, encoding: .utf8) ?? "",
-                     err: String(data: errData, encoding: .utf8) ?? "")
+    // wg-quick's backgrounded route monitor briefly inherits our pipes; give
+    // EOF a moment, then stop collecting rather than wait on it.
+    let grace = DispatchTime.now() + 2
+    out.waitEOF(until: grace); err.waitEOF(until: grace)
+    out.stop(); err.stop()
+    return CmdResult(status: p.terminationStatus, out: out.string, err: err.string)
 }
 
 /// sudo -n: never prompts. Fails fast if the sudoers rule is missing.
@@ -170,9 +212,29 @@ enum WG {
     }
 
     /// Quick probe: is `sudo -n` usable for our commands (rule installed)?
-    static func sudoReady() -> Bool {
+    /// nil when the probe itself failed to run or timed out — that says
+    /// nothing about the rule, so it is reported as a probe failure, not a denial.
+    static func sudoReady() -> Bool? {
         // `sudo -n -l <cmd>` exits 0 if allowed without a password, non-zero otherwise.
-        run("/usr/bin/sudo", ["-n", "-l", Env.wgQuick, "up", tunnelNames().first ?? "wg0"], timeout: 5).status == 0
+        let r = run("/usr/bin/sudo", ["-n", "-l", Env.wgQuick, "up", tunnelNames().first ?? "wg0"], timeout: 5)
+        return r.indeterminate ? nil : r.status == 0
+    }
+
+    /// Flush the macOS DNS resolver cache. Useful after switching networks
+    /// (e.g. leaving a hotspot) leaves stale records that hang the tunnel.
+    /// Returns nil on success, or an error message.
+    static func resetDNS() -> String? {
+        let flush = sudo(["/usr/bin/dscacheutil", "-flushcache"], timeout: 10)
+        if flush.status != 0 {
+            let msg = (flush.err.isEmpty ? flush.out : flush.err).trimmingCharacters(in: .whitespacesAndNewlines)
+            return msg.isEmpty ? "dscacheutil exited with status \(flush.status)" : msg
+        }
+        let hup = sudo(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout: 10)
+        if hup.status != 0 {
+            let msg = (hup.err.isEmpty ? hup.out : hup.err).trimmingCharacters(in: .whitespacesAndNewlines)
+            return msg.isEmpty ? "killall mDNSResponder exited with status \(hup.status)" : msg
+        }
+        return nil
     }
 }
 
@@ -198,18 +260,25 @@ func agoString(_ unix: Int) -> String {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var tunnels: [Tunnel] = []
-    private var sudoReady = true    // optimistic until the background probe says otherwise
+    private enum SudoState { case ready, denied, probeFailed }
+    private var sudoState: SudoState = .ready    // optimistic until the background probe says otherwise
+    private var refreshInFlight = false
     private var refreshTimer: Timer?
     private var menuTimer: Timer?
     private let workQueue = DispatchQueue(label: "wg.refresh", qos: .userInitiated)
     private var busy = false
+    // Fallback UI for when the menu bar is too full and macOS hides the status
+    // item behind the notch: a plain window, shown only on an explicit open.
+    private var controlWindow: NSWindow?
+    private var windowTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)  // no Dock icon
+        installMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu.delegate = self
         statusItem.menu = menu
@@ -219,6 +288,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        if !launchedAsLoginItem() { showControlWindow() }
+    }
+
+    // Re-opening a running app (Finder, Spotlight, `open`) is the explicit ask.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControlWindow()
+        return false
+    }
+
+    // The login item is registered hidden; LaunchServices tags that launch's
+    // open-application event so we can stay out of the way at boot.
+    private func launchedAsLoginItem() -> Bool {
+        guard let ev = NSAppleEventManager.shared().currentAppleEvent,
+              let prop = ev.paramDescriptor(forKeyword: AEKeyword(keyAEPropData)) else { return false }
+        return Int(prop.enumCodeValue) == keyAELaunchedAsLogInItem
+    }
+
+    // An accessory app has no visible menu bar, but key equivalents still
+    // route through mainMenu, so this is what makes ⌘W / ⌘Q work in the window.
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "Quit WireGuardMenu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+        NSApp.mainMenu = mainMenu
     }
 
     private func updateIcon() {
@@ -231,15 +328,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.toolTip = anyUp ? "WireGuard: connected" : "WireGuard: off"
     }
 
+    // One refresh at a time: the 1s menu timer must not queue work behind a
+    // slow command, or the backlog outlives the menu.
     private func refresh() {
+        guard !refreshInFlight else { return }
+        refreshInFlight = true
         workQueue.async { [weak self] in
             let snap = WG.snapshot()
             let ready = WG.sudoReady()
             DispatchQueue.main.async {
-                self?.tunnels = snap
-                self?.sudoReady = ready
-                self?.updateIcon()
-                if self?.menu.numberOfItems ?? 0 > 0 { self?.rebuildMenu() }
+                guard let self = self else { return }
+                self.refreshInFlight = false
+                self.tunnels = snap
+                switch ready {
+                case .some(true):  self.sudoState = .ready
+                case .some(false): self.sudoState = .denied
+                case .none:        self.sudoState = .probeFailed
+                }
+                self.updateIcon()
+                if self.menu.numberOfItems > 0 { self.rebuildMenu() }
+                self.rebuildWindowContent()
             }
         }
     }
@@ -300,10 +408,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        if !sudoReady {
+        switch sudoState {
+        case .ready:
+            break
+        case .denied:
             let warn = NSMenuItem(title: "⚠︎ Passwordless sudo not set up — run install.sh",
                                   action: #selector(openInstallHelp), keyEquivalent: "")
             warn.target = self
+            menu.addItem(warn)
+            menu.addItem(.separator())
+        case .probeFailed:
+            let warn = NSMenuItem(title: "⚠︎ Sudo permission probe failed", action: nil, keyEquivalent: "")
+            warn.isEnabled = false
             menu.addItem(warn)
             menu.addItem(.separator())
         }
@@ -311,6 +427,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let refreshItem = NSMenuItem(title: "Refresh", action: #selector(manualRefresh), keyEquivalent: "r")
         refreshItem.target = self
         menu.addItem(refreshItem)
+
+        let dnsItem = NSMenuItem(title: "Reset DNS", action: #selector(resetDNS), keyEquivalent: "")
+        dnsItem.target = self
+        if busy { dnsItem.isEnabled = false }
+        menu.addItem(dnsItem)
 
         let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
@@ -328,10 +449,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleTunnel(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String, !busy else { return }
+        if let name = sender.representedObject as? String { toggle(name) }
+    }
+
+    @objc private func toggleFromWindow(_ sender: NSButton) {
+        if let name = sender.identifier?.rawValue { toggle(name) }
+    }
+
+    private func toggle(_ name: String) {
+        guard !busy else { return }
         let current = tunnels.first { $0.name == name }?.up ?? false
         busy = true
-        rebuildMenu()
+        updateUI()
         workQueue.async { [weak self] in
             let err = WG.toggle(name, up: !current)
             let snap = WG.snapshot()
@@ -339,17 +468,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.busy = false
                 self?.tunnels = snap
                 self?.updateIcon()
-                self?.rebuildMenu()
+                self?.updateUI()
                 if let err = err { self?.alert("Could not \(current ? "deactivate" : "activate") \(name)", err) }
             }
         }
     }
 
+    private func updateUI() {
+        rebuildMenu()
+        rebuildWindowContent()
+    }
+
     @objc private func manualRefresh() { refresh() }
+
+    @objc private func resetDNS() {
+        guard !busy else { return }
+        busy = true
+        updateUI()
+        workQueue.async { [weak self] in
+            let err = WG.resetDNS()
+            DispatchQueue.main.async {
+                self?.busy = false
+                self?.updateUI()
+                if let err = err {
+                    self?.alert("Could not reset DNS", err)
+                } else {
+                    self?.alert("DNS reset", "Flushed the DNS cache and restarted mDNSResponder.")
+                }
+            }
+        }
+    }
 
     @objc private func openInstallHelp() {
         alert("Passwordless sudo not configured",
               "Toggling tunnels needs a scoped, passwordless sudo rule.\n\nRun:\n  sudo bash ~/wg-menubar/install.sh\n\nUntil then, activating a tunnel would fail (sudo -n does not prompt).")
+    }
+
+    // MARK: Control window
+
+    private func showControlWindow() {
+        if controlWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 120),
+                             styleMask: [.titled, .closable, .miniaturizable],
+                             backing: .buffered, defer: false)
+            w.title = "WireGuard (wg-quick)"
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.center()
+            controlWindow = w
+        }
+        rebuildWindowContent(force: true)
+        NSApp.activate(ignoringOtherApps: true)
+        controlWindow?.makeKeyAndOrderFront(nil)
+        if windowTimer == nil {
+            windowTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        }
+        refresh()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        windowTimer?.invalidate()
+        windowTimer = nil
+    }
+
+    // Rebuilding a hidden window is wasted work, except right before showing it.
+    private func rebuildWindowContent(force: Bool = false) {
+        guard let w = controlWindow, w.isVisible || force else { return }
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        if tunnels.isEmpty {
+            stack.addArrangedSubview(secondaryLabel("No tunnels in \(Env.configDir)"))
+        }
+        for t in tunnels {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 8
+            let name = NSTextField(labelWithString: "\(t.up ? "●" : "○")  \(t.name)")
+            name.font = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+            let state = NSTextField(labelWithString: t.up ? "connected" : "off")
+            state.textColor = t.up ? .systemGreen : .secondaryLabelColor
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let button = NSButton(title: t.up ? "Deactivate" : "Activate", target: self, action: #selector(toggleFromWindow(_:)))
+            button.identifier = NSUserInterfaceItemIdentifier(t.name)
+            button.isEnabled = !busy
+            if !t.up { button.keyEquivalent = "\r" }
+            [name, state, spacer, button].forEach { row.addArrangedSubview($0) }
+            row.widthAnchor.constraint(equalToConstant: 348).isActive = true
+            stack.addArrangedSubview(row)
+
+            if t.up, let s = t.stat {
+                var lines = ["Endpoint:  \(s.endpoint.isEmpty ? "—" : s.endpoint)",
+                             "Handshake:  \(agoString(s.lastHandshake))",
+                             "Transfer:  ↓ \(humanBytes(s.rx))   ↑ \(humanBytes(s.tx))"]
+                if let ut = t.utun { lines.append("Interface:  \(ut)") }
+                stack.addArrangedSubview(secondaryLabel(lines.joined(separator: "\n")))
+            } else if t.up {
+                stack.addArrangedSubview(secondaryLabel("(stats unavailable — re-run install.sh to refresh the sudo rule)"))
+            }
+        }
+
+        switch sudoState {
+        case .ready: break
+        case .denied: stack.addArrangedSubview(secondaryLabel("⚠︎ Passwordless sudo not set up — run: sudo bash ~/wg-menubar/install.sh"))
+        case .probeFailed: stack.addArrangedSubview(secondaryLabel("⚠︎ Sudo permission probe failed"))
+        }
+
+        let actions = NSStackView()
+        actions.orientation = .horizontal
+        actions.spacing = 8
+        let refreshButton = NSButton(title: "Refresh", target: self, action: #selector(manualRefresh))
+        let dnsButton = NSButton(title: "Reset DNS", target: self, action: #selector(resetDNS))
+        dnsButton.isEnabled = !busy
+        let quitButton = NSButton(title: "Quit", target: NSApp, action: #selector(NSApplication.terminate(_:)))
+        [refreshButton, dnsButton, quitButton].forEach { actions.addArrangedSubview($0) }
+        stack.addArrangedSubview(actions)
+
+        stack.layoutSubtreeIfNeeded()
+        let size = stack.fittingSize
+        w.contentView = stack
+        w.setContentSize(NSSize(width: max(size.width, 380), height: size.height))
+    }
+
+    private func secondaryLabel(_ text: String) -> NSTextField {
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        l.textColor = .secondaryLabelColor
+        l.preferredMaxLayoutWidth = 348
+        l.widthAnchor.constraint(lessThanOrEqualToConstant: 348).isActive = true
+        return l
     }
 
     private func alert(_ title: String, _ info: String) {
